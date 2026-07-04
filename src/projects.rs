@@ -740,18 +740,72 @@ fn allocated_size(md: &fs::Metadata, _path: &Path) -> u64 {
     md.len()
 }
 
+/// Running byte counter that deduplicates hardlinks, mirroring `du`'s default
+/// behavior: a file with more than one directory entry is counted exactly once
+/// — on its first appearance — instead of once per link.
+///
+/// This matters because Cargo's `target/` hardlinks every build script and
+/// binary under both `target/debug/` and `target/debug/deps/`. Summing each
+/// directory entry naively counts the same blocks twice, so the "reclaimable"
+/// total balloons past what `df` reports as actually on disk. With dedup, the
+/// total matches `du`/`df` and reflects the bytes truly freed by deleting the
+/// artifact directory.
+///
+/// Only multiply-linked files consult the seen-inode set, so the common
+/// `nlink == 1` case stays out of the (contended) lock. The set lives behind a
+/// `Mutex` so a single counter can be shared across the parallel
+/// [`DiskItem::from_analyze`](crate::DiskItem::from_analyze) tree walk via
+/// `Arc`. On platforms without a cheap inode query (Windows, where Cargo
+/// doesn't hardlink) every file is counted, preserving the prior behavior.
+pub(crate) struct FileSizeCounter {
+    apparent: bool,
+    #[cfg(unix)]
+    seen: std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
+}
+
+impl FileSizeCounter {
+    pub(crate) fn new(apparent: bool) -> Self {
+        Self {
+            apparent,
+            #[cfg(unix)]
+            seen: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    /// Account for one file, returning its contribution to the running total:
+    /// its full size when newly seen (or singly-linked), `0` when it is a
+    /// hardlink whose inode was already counted. `path` is needed for the
+    /// non-apparent (on-disk allocation) size on Windows.
+    pub(crate) fn add(&self, md: &fs::Metadata, path: &Path) -> u64 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Only files with more than one link can be double-counted; track
+            // just those to keep the lock uncontended for the common case.
+            if md.nlink() > 1 {
+                let mut seen = self.seen.lock().expect("FileSizeCounter mutex poisoned");
+                if !seen.insert((md.dev(), md.ino())) {
+                    return 0;
+                }
+            }
+        }
+        file_size(md, path, self.apparent)
+    }
+}
+
 /// Total size in bytes of all regular files beneath `path` (recursive),
 /// traversed with the same options as [`scan`].
 ///
 /// [`scan`]: scan
 pub fn dir_size<P: AsRef<path::Path>>(path: &P, options: &ScanOptions) -> u64 {
+    let counter = FileSizeCounter::new(options.apparent);
     build_walkdir_iter(path, options)
         .it
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
             let md = e.metadata().ok()?;
-            Some(file_size(&md, e.path(), options.apparent))
+            Some(counter.add(&md, e.path()))
         })
         .sum()
 }
@@ -790,6 +844,7 @@ fn project_size_and_mtime(project: &Project, options: &ScanOptions) -> (u64, Opt
 
     let mut total_artifact_size: u64 = 0;
     let mut latest_mtime: Option<SystemTime> = None;
+    let counter = FileSizeCounter::new(options.apparent);
 
     for entry in walkdir::WalkDir::new(&project.path)
         .follow_links(options.follow_symlinks)
@@ -806,11 +861,14 @@ fn project_size_and_mtime(project: &Project, options: &ScanOptions) -> (u64, Opt
         }
 
         // Artifact accounting: only count files beneath an artifact directory.
+        // `counter.add` dedups hardlinks so a file linked under two paths inside
+        // the artifact tree (Cargo does this for build scripts/binaries) counts
+        // once — matching the bytes truly freed by deleting the directory.
         if artifact_prefixes
             .iter()
             .any(|prefix| entry.path().starts_with(prefix))
         {
-            total_artifact_size += file_size(&metadata, entry.path(), options.apparent);
+            total_artifact_size += counter.add(&metadata, entry.path());
         }
 
         // mtime accounting: every file, not just artifacts.
@@ -1089,6 +1147,29 @@ mod tests {
         assert!(size > 0);
     }
 
+    /// A hardlinked file is a single inode reachable under two names. `dir_size`
+    /// must count its bytes once, not once per link — otherwise Cargo-style
+    /// `target/` trees (which hardlink build scripts and binaries) are
+    /// overcounted and the "reclaimable" figure exceeds what's truly on disk.
+    #[cfg(unix)]
+    #[test]
+    fn dir_size_counts_hardlinked_file_once() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        // 10-byte file, then a second directory entry (hardlink) to the same inode.
+        touch(&target, "a.bin", "0123456789");
+        fs::hard_link(target.join("a.bin"), target.join("b.bin")).unwrap();
+
+        // Sanity: the two names really do share one inode with nlink == 2.
+        assert_eq!(fs::metadata(target.join("a.bin")).unwrap().nlink(), 2);
+
+        // Deduped: 10 bytes, not 20.
+        assert_eq!(dir_size(&target, &opts()), 10);
+    }
+
     // ------------------------------------------------------------------
     // analyze
     // ------------------------------------------------------------------
@@ -1129,6 +1210,27 @@ mod tests {
         assert_eq!(analysis.artifact_size, 5);
         // mtime must be obtainable for a freshly written file.
         assert!(analysis.last_modified.is_some());
+    }
+
+    /// Regression: a hardlinked artifact (two directory entries, one inode)
+    /// must contribute its bytes exactly once to the project's reclaimable
+    /// total. This is the user-facing bug — Cargo hardlinks made the reported
+    /// total far exceed the disk's real used space.
+    #[cfg(unix)]
+    #[test]
+    fn analyze_dedups_hardlinked_artifacts() {
+        let (_keep, root) = fresh_root();
+        let a = root.join("a");
+        fs::create_dir_all(a.join("target")).unwrap();
+        touch(&a, "Cargo.toml", "");
+        // 10-byte artifact, then a second link to it inside target/.
+        touch(&a, "target/real.o", "0123456789");
+        fs::hard_link(a.join("target/real.o"), a.join("target/link.o")).unwrap();
+
+        let analyses: Vec<_> = analyze(&root, &opts()).collect();
+        assert_eq!(analyses.len(), 1);
+        // 10 bytes reclaimable, NOT 20 — the hardlink must not double-count.
+        assert_eq!(analyses[0].artifact_size, 10);
     }
 
     #[test]
