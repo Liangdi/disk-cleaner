@@ -1,8 +1,17 @@
+## [0.1.5] - 2026-07-04
+
+### 🐛 Bug Fixes
+
+- Count hardlinked files once to fix inflated reclaimable sizes
 ## [0.1.4] - 2026-06-17
 
 ### 🐛 Bug Fixes
 
 - *(build)* Enable errhandlingapi and fileapi features for winapi
+
+### ⚙️ Miscellaneous Tasks
+
+- Release disk-cleaner version 0.1.4
 ## [0.1.3] - 2026-06-17
 
 ### 🐛 Bug Fixes
