@@ -716,6 +716,19 @@ pub fn scan<P: AsRef<path::Path>>(
 /// Single file's counted size: its logical length when `apparent`, otherwise
 /// its on-disk allocation. Mirrors the size semantics of `FileInfo::from_path`
 /// but operates on borrowed metadata already obtained by walkdir (no re-stat).
+/// `std::fs::Metadata` for a walkdir entry, honoring the same symlink decision
+/// the walk itself made. Needed because walkdir 3's opaque `Metadata` can't be
+/// converted to `fs::Metadata`, which [`FileSizeCounter`] requires for
+/// `MetadataExt` access (nlink/dev/ino). On Unix `DirEntry::metadata` always
+/// performed this same `stat`/`lstat` call, so no extra syscall is added.
+fn entry_fs_metadata(entry: &walkdir::DirEntry, follow_symlinks: bool) -> Option<fs::Metadata> {
+    if follow_symlinks {
+        fs::metadata(entry.path()).ok()
+    } else {
+        fs::symlink_metadata(entry.path()).ok()
+    }
+}
+
 fn file_size(md: &fs::Metadata, path: &Path, apparent: bool) -> u64 {
     if apparent {
         md.len()
@@ -804,7 +817,7 @@ pub fn dir_size<P: AsRef<path::Path>>(path: &P, options: &ScanOptions) -> u64 {
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
-            let md = e.metadata().ok()?;
+            let md = entry_fs_metadata(&e, options.follow_symlinks)?;
             Some(counter.add(&md, e.path()))
         })
         .sum()
@@ -852,9 +865,9 @@ fn project_size_and_mtime(project: &Project, options: &ScanOptions) -> (u64, Opt
         .into_iter()
         .filter_map(|e| e.ok())
     {
-        let metadata = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => continue,
+        let metadata = match entry_fs_metadata(&entry, options.follow_symlinks) {
+            Some(m) => m,
+            None => continue,
         };
         if !metadata.is_file() {
             continue;
