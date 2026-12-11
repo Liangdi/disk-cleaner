@@ -1,8 +1,17 @@
+## [0.1.6] - 2026-12-11
+
+### 🚀 Features
+
+- Show df-style filesystem overview before the scan
 ## [0.1.5] - 2026-07-04
 
 ### 🐛 Bug Fixes
 
 - Count hardlinked files once to fix inflated reclaimable sizes
+
+### ⚙️ Miscellaneous Tasks
+
+- Release disk-cleaner version 0.1.5
 ## [0.1.4] - 2026-06-17
 
 ### 🐛 Bug Fixes
