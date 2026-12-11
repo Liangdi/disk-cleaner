@@ -1,6 +1,6 @@
 use atty::Stream;
 use clap::Parser;
-use disk_cleaner::{analyze, DiskItem, FileInfo, ProjectAnalysis, ScanOptions};
+use disk_cleaner::{analyze, DiskItem, FileInfo, FsUsage, ProjectAnalysis, ScanOptions};
 use pretty_bytes::converter::convert as pretty_bytes;
 use std::collections::BTreeSet;
 use std::env;
@@ -62,6 +62,71 @@ fn print_logo(buffer: &mut Buffer) -> io::Result<()> {
     writeln!(buffer, "━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸")?;
 
     Ok(())
+}
+
+/// Width (in characters) of the df-style occupancy bar.
+const USAGE_BAR_WIDTH: usize = 24;
+
+/// Build the `[████████░░░░░░]` bar for a used fraction. Pure text — no ANSI
+/// codes — so it is safe on piped output too. Out-of-range or non-finite
+/// fractions clamp to an empty/full bar instead of panicking.
+fn usage_bar(fraction: f64, width: usize) -> String {
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = ((fraction * width as f64).round() as usize).min(width);
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+/// Write the filesystem occupancy overview shown before the scan starts:
+///
+/// ```text
+/// Disk usage (mounted at /):
+///   [██████████████████░░░░░░]  73.3%
+///   Total 937.5 GB │ Used 687.2 GB │ Free 250.3 GB
+/// ```
+fn write_fs_usage(buffer: &mut Buffer, usage: &FsUsage) -> io::Result<()> {
+    let fraction = usage.used_fraction();
+    let pct = fraction * 100.0;
+    let mount = usage
+        .mount_point
+        .as_deref()
+        .map(|m| format!(" (mounted at {})", m))
+        .unwrap_or_default();
+
+    // Section header, dimmed like the logo's subtitle.
+    buffer.set_color(ColorSpec::new().set_fg(Some(Color::Rgb(100, 100, 100))))?;
+    writeln!(buffer, "Disk usage{}:", mount)?;
+    buffer.reset()?;
+
+    // Escalating fill color as pressure rises — thresholds mirror the TUI's
+    // red/yellow size alerts (90%+ red, 75%+ yellow, otherwise cyan).
+    let bar_color = if pct >= 90.0 {
+        Color::Red
+    } else if pct >= 75.0 {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
+    buffer.set_color(ColorSpec::new().set_fg(Some(bar_color)))?;
+    writeln!(
+        buffer,
+        "  {} {:>5.1}%",
+        usage_bar(fraction, USAGE_BAR_WIDTH),
+        pct
+    )?;
+    buffer.reset()?;
+
+    writeln!(
+        buffer,
+        "  Total {} │ Used {} │ Free {}",
+        pretty_bytes(usage.total as f64),
+        pretty_bytes(usage.used as f64),
+        pretty_bytes(usage.free as f64),
+    )?;
+    writeln!(buffer)
 }
 
 /// A terminal spinner shown while a long synchronous operation (the directory
@@ -158,6 +223,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 writeln!(&mut intro)?;
             }
             writeln!(&mut intro, "Analyzing: {}\n", target_dir.display())?;
+            // df-style filesystem overview: how full the disk is, visible
+            // before the scan starts so the wait has immediate context.
+            // Best-effort — an exotic/unreadable volume just skips the
+            // section and the scan proceeds regardless.
+            if matches!(file_info, FileInfo::Directory { .. }) {
+                if let Ok(usage) = FsUsage::from_path(target_dir) {
+                    write_fs_usage(&mut intro, &usage)?;
+                }
+            }
             stdout.print(&intro)?;
         }
     }
@@ -648,6 +722,25 @@ mod tests {
         info.pop();
         assert_eq!(info.level, 0);
         assert!(info.indents.is_empty(), "indents not fully popped: {:?}", info.indents);
+    }
+
+    // ------------------------------------------------------------------
+    // usage_bar
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn usage_bar_boundaries_and_clamping() {
+        assert_eq!(usage_bar(0.0, 10), "[░░░░░░░░░░]");
+        assert_eq!(usage_bar(0.5, 10), "[█████░░░░░]");
+        assert_eq!(usage_bar(1.0, 10), "[██████████]");
+        // Rounding: 0.45 of 10 → 4.5 → 5 filled (round-half-up).
+        assert_eq!(usage_bar(0.45, 10), "[█████░░░░░]");
+        // Out-of-range fractions clamp, never panic.
+        assert_eq!(usage_bar(-0.5, 10), "[░░░░░░░░░░]");
+        assert_eq!(usage_bar(1.5, 10), "[██████████]");
+        // Non-finite fractions degrade to an empty bar.
+        assert_eq!(usage_bar(f64::NAN, 10), "[░░░░░░░░░░]");
+        assert_eq!(usage_bar(f64::INFINITY, 10), "[░░░░░░░░░░]");
     }
 
     // ------------------------------------------------------------------

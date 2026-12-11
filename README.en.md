@@ -14,6 +14,9 @@ WinDirStat-style tree browser plus a Kondo-style build-artifact cleaner, in one
   to *Projects* mode and reclaim space from stale build artifacts.
 - **Real on-disk size.** Reports allocated blocks on Unix and NTFS-compressed
   size on Windows — or logical length with `-a`.
+- **Disk overview before scanning.** A df-style header shows the target
+  filesystem's mount point, total/used/free space, and an occupancy bar while
+  the scan is still running.
 - **Parallel scanning.** Walks the tree with `rayon`, so large filesystems stay
   responsive. Scans also respect filesystem boundaries (no crossing mounts).
 - **Interactive TUI.** A sci-fi HUD interface with a tree, detail panel, gauges,
@@ -76,9 +79,11 @@ disk --tui /path/to/dir   # interactive TUI on a directory
 
 ### CLI output
 
-Each row prints a color-coded share-of-parent percentage and an allocated size;
-directories are suffixed with `/`. Color signals magnitude — green for the root,
-red for the heavy hitters, cyan otherwise.
+Before the scan starts, a df-style header prints the target filesystem's mount
+point, total/used/free space, and an occupancy bar. Each row then prints a
+color-coded share-of-parent percentage and an allocated size; directories are
+suffixed with `/`. Color signals magnitude — green for the root, red for the
+heavy hitters, cyan otherwise.
 
 ```
 $ disk -d 2 ~/projects
@@ -90,6 +95,10 @@ $ disk -d 2 ~/projects
   ╺━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╸
 
 Analyzing: /home/you/projects
+
+Disk usage (mounted at /):
+  [██████████████░░░░░░░░░░]  58.2%
+  Total 512 GB │ Used 298 GB │ Free 214 GB
 
  82.34% [12.4 GB] ─── rust/
  ├ 11.82% [1.8 GB]  ─── node/

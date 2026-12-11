@@ -433,6 +433,7 @@ dependencies = [
  "atty",
  "clap",
  "crossterm",
+ "libc",
  "pretty-bytes",
  "ratatui",
  "ratatui-style",
